@@ -1,0 +1,54 @@
+name: Localization dry run (PoC)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ocp_version:
+        description: "OCP version (e.g. 4.21)"
+        required: true
+        type: string
+      sprint:
+        description: "Sprint number (e.g. 258)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: localization-dry-run-poc
+  cancel-in-progress: true
+
+jobs:
+  dry-run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: ".nvmrc"
+
+      - name: Verify required runner dependencies
+        run: |
+          for tool in node npm git jq make; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              echo "Error: required tool '$tool' is not available on this runner." >&2
+              exit 1
+            fi
+          done
+
+      - name: Install frontend dependencies
+        run: make install-frontend-ci
+
+      - name: Run localization dry run
+        working-directory: web
+        env:
+          OCP_VERSION: ${{ inputs.ocp_version }}
+          SPRINT: ${{ inputs.sprint }}
+        run: ./i18n-scripts/localization.sh -v "$OCP_VERSION" -s "$SPRINT" -n
