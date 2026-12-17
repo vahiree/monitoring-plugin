@@ -1,0 +1,238 @@
+name: Localization dry run (PoC)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "What to run"
+        required: true
+        type: choice
+        options:
+          - dry-run
+          - api-connectivity
+          - test-upload
+          - mail-diagnostics
+        default: dry-run
+      ocp_version:
+        description: "OCP version (e.g. 4.21) - only used for dry-run mode"
+        required: true
+        type: string
+        default: "4.21"
+      sprint:
+        description: "Sprint number (e.g. 258) - only used for dry-run mode"
+        required: true
+        type: string
+        default: "258"
+
+permissions:
+  contents: read
+
+jobs:
+  dry-run:
+    if: inputs.mode == 'dry-run'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: localization-dry-run-poc
+      cancel-in-progress: true
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: ".nvmrc"
+
+      - name: Verify required runner dependencies
+        run: |
+          for tool in node npm git jq make; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              echo "Error: required tool '$tool' is not available on this runner." >&2
+              exit 1
+            fi
+          done
+
+      - name: Install frontend dependencies
+        run: make install-frontend-ci
+
+      - name: Run localization dry run
+        working-directory: web
+        env:
+          OCP_VERSION: ${{ inputs.ocp_version }}
+          SPRINT: ${{ inputs.sprint }}
+        run: ./i18n-scripts/localization.sh -v "$OCP_VERSION" -s "$SPRINT" -n
+
+  api-connectivity:
+    if: >-
+      inputs.mode == 'api-connectivity' &&
+      github.repository == 'vahiree/monitoring-plugin' &&
+      github.ref == 'refs/heads/gh-actions-localization-poc'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: memsource-poc
+    concurrency:
+      group: localization-api-connectivity-poc
+      cancel-in-progress: true
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: ".nvmrc"
+
+      - name: Verify required runner dependencies
+        run: |
+          if ! command -v node >/dev/null 2>&1; then
+            echo "Error: required tool 'node' is not available on this runner." >&2
+            exit 1
+          fi
+
+      - name: Verify Memsource API connectivity (read-only)
+        env:
+          MEMSOURCE_USERNAME: ${{ secrets.MEMSOURCE_USERNAME }}
+          MEMSOURCE_PASSWORD: ${{ secrets.MEMSOURCE_PASSWORD }}
+        run: node .github/scripts/verify-memsource-connectivity.js
+
+  test-upload:
+    if: >-
+      inputs.mode == 'test-upload' &&
+      github.repository == 'vahiree/monitoring-plugin' &&
+      github.ref == 'refs/heads/gh-actions-localization-poc'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    environment: memsource-poc
+    concurrency:
+      group: localization-test-upload-poc
+      cancel-in-progress: false
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: ".nvmrc"
+
+      - name: Verify required runner dependencies
+        run: |
+          for tool in node npm make; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              echo "Error: required tool '$tool' is not available on this runner." >&2
+              exit 1
+            fi
+          done
+
+      - name: Install frontend dependencies
+        run: make install-frontend-ci
+
+      - name: Run synthetic Memsource test upload (test template only)
+        env:
+          MEMSOURCE_USERNAME: ${{ secrets.MEMSOURCE_USERNAME }}
+          MEMSOURCE_PASSWORD: ${{ secrets.MEMSOURCE_PASSWORD }}
+        run: node .github/scripts/run-test-upload.js
+
+  mail-diagnostics:
+    # No credentials, no mutations - carries none of the api-connectivity/test-upload
+    # restrictions (no environment, not part of credentialed-mode-guard below).
+    if: inputs.mode == 'mail-diagnostics'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check for sendmail, Postfix and DNS lookup tools
+        run: |
+          echo "## Installed mail/DNS tools" >> "$GITHUB_STEP_SUMMARY"
+          for tool in sendmail postfix dig host; do
+            if command -v "$tool" >/dev/null 2>&1; then
+              echo "- \`$tool\`: present ($(command -v "$tool"))" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "- \`$tool\`: not installed" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+
+      - name: Check Postfix availability via the Ubuntu package manager
+        run: |
+          echo "## Postfix package availability (informational only - nothing is installed)" >> "$GITHUB_STEP_SUMMARY"
+          set +e
+          POLICY_OUTPUT="$(apt-cache policy postfix 2>&1)"
+          POLICY_STATUS=$?
+          set -e
+          if [[ "$POLICY_STATUS" -ne 0 || -z "$POLICY_OUTPUT" ]]; then
+            echo "Postfix package availability is inconclusive (apt-cache policy returned no usable output)." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            echo "$POLICY_OUTPUT" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Resolve public MX records for redhat.com
+        run: |
+          echo "## redhat.com MX records" >> "$GITHUB_STEP_SUMMARY"
+          MX_RAW=""
+          MX_TOOL=""
+          if command -v dig >/dev/null 2>&1; then
+            MX_TOOL="dig"
+            MX_RAW="$(dig +short MX redhat.com 2>/dev/null)" || true
+          elif command -v host >/dev/null 2>&1; then
+            MX_TOOL="host"
+            MX_RAW="$(host -t MX redhat.com 2>/dev/null | sed -n 's/.* mail is handled by \([0-9]*\) \(.*\)\.$/\1 \2/p')" || true
+          fi
+
+          if [[ -z "$MX_TOOL" ]]; then
+            echo "Neither dig nor host is available on this runner - cannot resolve MX records." >> "$GITHUB_STEP_SUMMARY"
+          elif [[ -z "$MX_RAW" ]]; then
+            echo "MX lookup via \`$MX_TOOL\` returned no records." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Resolved via \`$MX_TOOL\` (priority, hostname):" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            echo "$MX_RAW" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+            CANDIDATE="$(echo "$MX_RAW" | sort -n | head -1 | awk '{print $2}' | sed 's/\.$//')"
+            if [[ "$CANDIDATE" =~ ^[A-Za-z0-9.-]+$ ]]; then
+              echo "MX_HOST=$CANDIDATE" >> "$GITHUB_ENV"
+            else
+              echo "Resolved MX hostname failed validation and will not be used for the connectivity check below." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+
+      - name: Test raw TCP reachability to a public redhat.com MX host on port 25 (no SMTP data sent)
+        run: |
+          echo "## Port 25 TCP reachability (connectivity test only - no SMTP commands or content sent)" >> "$GITHUB_STEP_SUMMARY"
+          if [[ -z "${MX_HOST:-}" ]]; then
+            echo "No validated MX host available from the previous step - skipping the connectivity check." >> "$GITHUB_STEP_SUMMARY"
+          else
+            set +e
+            timeout 5 bash -c 'exec 3<>/dev/tcp/$1/25' _ "$MX_HOST" 2>/dev/null
+            RESULT=$?
+            set -e
+            if [[ "$RESULT" -eq 0 ]]; then
+              echo "TCP connection to \`$MX_HOST:25\` succeeded. No data was sent; the connection was closed immediately. This shows port 25 egress to this specific host was not blocked for this run - it does not by itself confirm general runner/network policy." >> "$GITHUB_STEP_SUMMARY"
+            elif [[ "$RESULT" -eq 124 ]]; then
+              echo "TCP connection to \`$MX_HOST:25\` timed out after 5s. This is consistent with, but not conclusive proof of, outbound port 25 filtering - it could also reflect transient network conditions or the remote host's own behavior." >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "TCP connection to \`$MX_HOST:25\` failed immediately (exit code $RESULT, e.g. connection refused or network unreachable). This does not by itself confirm port 25 is blocked at the network/policy level." >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+
+  credentialed-mode-guard:
+    # Fails explicitly instead of leaving the run as a silent all-skipped success when a
+    # credential-bearing mode is requested from outside the authorized repo/branch.
+    if: >-
+      (inputs.mode == 'api-connectivity' || inputs.mode == 'test-upload') &&
+      !(github.repository == 'vahiree/monitoring-plugin' && github.ref == 'refs/heads/gh-actions-localization-poc')
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Reject unauthorized credentialed-mode run
+        run: |
+          echo "Error: api-connectivity and test-upload modes are restricted to vahiree/monitoring-plugin on gh-actions-localization-poc." >&2
+          exit 1
