@@ -2,8 +2,13 @@
 // Uses only Node's built-in test runner/assert - no new dependency for a CI-only script.
 // Integration-style: real synthetic PO generation (export-pos.sh/i18n-to-po.js are not
 // mocked), only global.fetch (the Memsource API boundary) is stubbed.
+//
+// All os.tmpdir()-based paths this file's SUT creates are confined to an isolated root
+// (via a TMPDIR override) so this suite can run concurrently with other test files -
+// including run-combined-e2e.test.js - without their shared-tmpdir cleanup assertions
+// colliding with each other's in-flight temporary workspaces.
 
-const { test, afterEach } = require('node:test');
+const { test, before, after, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
@@ -113,6 +118,24 @@ function queueFetchWithEcho(scripted, { failAtUploadIndex } = {}) {
   return calls;
 }
 
+let tmpRoot;
+let originalGlobalTmpdir;
+
+before(() => {
+  originalGlobalTmpdir = process.env.TMPDIR;
+  tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'run-test-upload-tmproot-'));
+  process.env.TMPDIR = tmpRoot;
+});
+
+after(() => {
+  if (originalGlobalTmpdir === undefined) {
+    delete process.env.TMPDIR;
+  } else {
+    process.env.TMPDIR = originalGlobalTmpdir;
+  }
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+});
+
 let originalEnv;
 
 afterEach(() => {
@@ -204,7 +227,7 @@ test('PO exporter subprocess does not inherit Memsource credentials', () => {
 
 test('creates exactly one project, uploads all 5 languages with the synthetic filename, verifies 5 imports, and cleans up', async () => {
   setCreds();
-  const before = fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith('memsource-test-upload-'));
+  const before = fs.readdirSync(tmpRoot).filter((f) => f.startsWith('memsource-test-upload-'));
 
   const calls = queueFetchWithEcho([
     loginResponse(),
@@ -252,13 +275,13 @@ test('creates exactly one project, uploads all 5 languages with the synthetic fi
     'Created test Memsource project: https://cloud.memsource.com/web/project2/show/proj-test',
   ]);
 
-  const after = fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith('memsource-test-upload-'));
+  const after = fs.readdirSync(tmpRoot).filter((f) => f.startsWith('memsource-test-upload-'));
   assert.deepEqual(after, before, 'temporary workspace must be removed after a successful run');
 });
 
 test('duplicate-protection: stops before creating a project, gives non-destructive recovery guidance, and still cleans up', async () => {
   setCreds();
-  const before = fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith('memsource-test-upload-'));
+  const before = fs.readdirSync(tmpRoot).filter((f) => f.startsWith('memsource-test-upload-'));
 
   const existingName = `[CI TEST UPLOAD] gh-actions-localization-poc run ${RUN_ID}`;
   const calls = queueFetch([
@@ -290,13 +313,13 @@ test('duplicate-protection: stops before creating a project, gives non-destructi
   assert.doesNotMatch(caught.message, /Not reusing or uploading/);
   assert.equal(calls.length, 2); // login + lookup only - no project creation, no uploads
 
-  const after = fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith('memsource-test-upload-'));
+  const after = fs.readdirSync(tmpRoot).filter((f) => f.startsWith('memsource-test-upload-'));
   assert.deepEqual(after, before, 'temporary workspace must be removed even on failure');
 });
 
 test('partial failure mid-upload: surfaces only a validated project URL and status, never raw API text, and cleans up', async () => {
   setCreds();
-  const before = fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith('memsource-test-upload-'));
+  const before = fs.readdirSync(tmpRoot).filter((f) => f.startsWith('memsource-test-upload-'));
 
   const calls = queueFetchWithEcho(
     [
@@ -328,13 +351,13 @@ test('partial failure mid-upload: surfaces only a validated project URL and stat
   const uploadCalls = calls.filter((c) => /\/jobs$/.test(c.url) && c.options.method === 'POST');
   assert.equal(uploadCalls.length, 2);
 
-  const after = fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith('memsource-test-upload-'));
+  const after = fs.readdirSync(tmpRoot).filter((f) => f.startsWith('memsource-test-upload-'));
   assert.deepEqual(after, before, 'temporary workspace must be removed after a partial failure');
 });
 
 test('a malformed project uid fails closed before logging success, never leaks it, and still cleans up', async () => {
   setCreds();
-  const before = fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith('memsource-test-upload-'));
+  const before = fs.readdirSync(tmpRoot).filter((f) => f.startsWith('memsource-test-upload-'));
 
   // A malformed uid that also looks like it could carry sensitive content, to prove it
   // never reaches the thrown message or any log line.
@@ -368,7 +391,7 @@ test('a malformed project uid fails closed before logging success, never leaks i
   assert.doesNotMatch(caught.message, /bad uid/);
   assert.deepEqual(logs, [], 'success must never be logged for an invalid project uid');
 
-  const after = fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith('memsource-test-upload-'));
+  const after = fs.readdirSync(tmpRoot).filter((f) => f.startsWith('memsource-test-upload-'));
   assert.deepEqual(after, before, 'temporary workspace must be removed even on this failure');
 });
 

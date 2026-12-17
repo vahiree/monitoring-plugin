@@ -200,6 +200,7 @@ async function main() {
 
     assertValidProjectResult(result, projectName);
     console.log(`Created test Memsource project: ${result.url}`);
+    return result;
   } finally {
     fs.rmSync(workDir, { recursive: true, force: true });
   }
