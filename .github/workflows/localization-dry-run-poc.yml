@@ -169,9 +169,11 @@ jobs:
           if [[ "$POLICY_STATUS" -ne 0 || -z "$POLICY_OUTPUT" ]]; then
             echo "Postfix package availability is inconclusive (apt-cache policy returned no usable output)." >> "$GITHUB_STEP_SUMMARY"
           else
-            echo '```' >> "$GITHUB_STEP_SUMMARY"
-            echo "$POLICY_OUTPUT" >> "$GITHUB_STEP_SUMMARY"
-            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            {
+              echo '```'
+              echo "$POLICY_OUTPUT"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Resolve public MX records for redhat.com
@@ -192,10 +194,12 @@ jobs:
           elif [[ -z "$MX_RAW" ]]; then
             echo "MX lookup via \`$MX_TOOL\` returned no records." >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "Resolved via \`$MX_TOOL\` (priority, hostname):" >> "$GITHUB_STEP_SUMMARY"
-            echo '```' >> "$GITHUB_STEP_SUMMARY"
-            echo "$MX_RAW" >> "$GITHUB_STEP_SUMMARY"
-            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            {
+              echo "Resolved via \`$MX_TOOL\` (priority, hostname):"
+              echo '```'
+              echo "$MX_RAW"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
 
             CANDIDATE="$(echo "$MX_RAW" | sort -n | head -1 | awk '{print $2}' | sed 's/\.$//')"
             if [[ "$CANDIDATE" =~ ^[A-Za-z0-9.-]+$ ]]; then
@@ -236,15 +240,22 @@ jobs:
       OCP_VERSION: ${{ inputs.ocp_version }}
       SPRINT: ${{ inputs.sprint }}
       MOCK_TEST_EMAIL: mock-test@example.invalid
-      MOCK_BIN_DIR: ${{ runner.temp }}/mock-bin
-      SUCCESS_ARGS_FILE: ${{ runner.temp }}/mock-success-args.txt
-      SUCCESS_STDIN_FILE: ${{ runner.temp }}/mock-success-stdin.txt
-      SUCCESS_COUNT_FILE: ${{ runner.temp }}/mock-success-count.txt
-      FAILURE_ARGS_FILE: ${{ runner.temp }}/mock-failure-args.txt
-      FAILURE_STDIN_FILE: ${{ runner.temp }}/mock-failure-stdin.txt
-      FAILURE_COUNT_FILE: ${{ runner.temp }}/mock-failure-count.txt
-      FAILURE_OUTPUT_FILE: ${{ runner.temp }}/mock-failure-script-output.txt
     steps:
+      # The runner context (and so $RUNNER_TEMP via ${{ runner.temp }}) is not available
+      # in job-level env: - resolve these paths here instead and export via $GITHUB_ENV.
+      - name: Resolve temporary file paths
+        run: |
+          {
+            echo "MOCK_BIN_DIR=$RUNNER_TEMP/mock-bin"
+            echo "SUCCESS_ARGS_FILE=$RUNNER_TEMP/mock-success-args.txt"
+            echo "SUCCESS_STDIN_FILE=$RUNNER_TEMP/mock-success-stdin.txt"
+            echo "SUCCESS_COUNT_FILE=$RUNNER_TEMP/mock-success-count.txt"
+            echo "FAILURE_ARGS_FILE=$RUNNER_TEMP/mock-failure-args.txt"
+            echo "FAILURE_STDIN_FILE=$RUNNER_TEMP/mock-failure-stdin.txt"
+            echo "FAILURE_COUNT_FILE=$RUNNER_TEMP/mock-failure-count.txt"
+            echo "FAILURE_OUTPUT_FILE=$RUNNER_TEMP/mock-failure-script-output.txt"
+          } >> "$GITHUB_ENV"
+
       - name: Record validation scope
         run: |
           echo "## Scope" >> "$GITHUB_STEP_SUMMARY"
@@ -370,10 +381,12 @@ jobs:
             exit 1
           fi
 
-          echo "## Successful mock submission" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Exactly 1 sendmail invocation with exactly 3 expected arguments: OK" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Exactly one From/To/Subject header, exact expected values, no Cc/Bcc: OK" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Expected body content: OK" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "## Successful mock submission"
+            echo "- Exactly 1 sendmail invocation with exactly 3 expected arguments: OK"
+            echo "- Exactly one From/To/Subject header, exact expected values, no Cc/Bcc: OK"
+            echo "- Expected body content: OK"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Run localization.sh --test-email against the mock (simulated sendmail failure)
         working-directory: web
@@ -411,16 +424,22 @@ jobs:
             exit 1
           fi
 
-          echo "## Simulated sendmail failure" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Exactly 1 sendmail invocation: OK" >> "$GITHUB_STEP_SUMMARY"
-          echo "- localization.sh exited non-zero and reported the expected error: OK" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "## Simulated sendmail failure"
+            echo "- Exactly 1 sendmail invocation: OK"
+            echo "- localization.sh exited non-zero and reported the expected error: OK"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Clean up temporary mock files
         if: always()
         run: |
-          rm -rf "$MOCK_BIN_DIR" \
-                 "$SUCCESS_ARGS_FILE" "$SUCCESS_STDIN_FILE" "$SUCCESS_COUNT_FILE" \
-                 "$FAILURE_ARGS_FILE" "$FAILURE_STDIN_FILE" "$FAILURE_COUNT_FILE" "$FAILURE_OUTPUT_FILE"
+          # Guard against unset paths in case the path-resolution step itself failed.
+          for f in "$MOCK_BIN_DIR" "$SUCCESS_ARGS_FILE" "$SUCCESS_STDIN_FILE" "$SUCCESS_COUNT_FILE" \
+                   "$FAILURE_ARGS_FILE" "$FAILURE_STDIN_FILE" "$FAILURE_COUNT_FILE" "$FAILURE_OUTPUT_FILE"; do
+            if [[ -n "$f" ]]; then
+              rm -rf "$f"
+            fi
+          done
 
   credentialed-mode-guard:
     # Fails explicitly instead of leaving the run as a silent all-skipped success when a
