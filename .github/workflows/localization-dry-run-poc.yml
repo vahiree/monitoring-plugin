@@ -10,6 +10,7 @@ on:
         options:
           - dry-run
           - api-connectivity
+          - test-upload
         default: dry-run
       ocp_version:
         description: "OCP version (e.g. 4.21) - only used for dry-run mode"
@@ -98,16 +99,56 @@ jobs:
           MEMSOURCE_PASSWORD: ${{ secrets.MEMSOURCE_PASSWORD }}
         run: node .github/scripts/verify-memsource-connectivity.js
 
-  api-connectivity-guard:
-    # Fails explicitly instead of leaving the run as a silent all-skipped success
-    # when api-connectivity is requested from outside the authorized repo/branch.
+  test-upload:
     if: >-
-      inputs.mode == 'api-connectivity' &&
+      inputs.mode == 'test-upload' &&
+      github.repository == 'vahiree/monitoring-plugin' &&
+      github.ref == 'refs/heads/gh-actions-localization-poc'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    environment: memsource-poc
+    concurrency:
+      group: localization-test-upload-poc
+      cancel-in-progress: false
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: ".nvmrc"
+
+      - name: Verify required runner dependencies
+        run: |
+          for tool in node npm make; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              echo "Error: required tool '$tool' is not available on this runner." >&2
+              exit 1
+            fi
+          done
+
+      - name: Install frontend dependencies
+        run: make install-frontend-ci
+
+      - name: Run synthetic Memsource test upload (test template only)
+        env:
+          MEMSOURCE_USERNAME: ${{ secrets.MEMSOURCE_USERNAME }}
+          MEMSOURCE_PASSWORD: ${{ secrets.MEMSOURCE_PASSWORD }}
+        run: node .github/scripts/run-test-upload.js
+
+  credentialed-mode-guard:
+    # Fails explicitly instead of leaving the run as a silent all-skipped success when a
+    # credential-bearing mode is requested from outside the authorized repo/branch.
+    if: >-
+      (inputs.mode == 'api-connectivity' || inputs.mode == 'test-upload') &&
       !(github.repository == 'vahiree/monitoring-plugin' && github.ref == 'refs/heads/gh-actions-localization-poc')
     runs-on: ubuntu-latest
     timeout-minutes: 1
     steps:
-      - name: Reject unauthorized api-connectivity run
+      - name: Reject unauthorized credentialed-mode run
         run: |
-          echo "Error: api-connectivity mode is restricted to vahiree/monitoring-plugin on gh-actions-localization-poc." >&2
+          echo "Error: api-connectivity and test-upload modes are restricted to vahiree/monitoring-plugin on gh-actions-localization-poc." >&2
           exit 1
