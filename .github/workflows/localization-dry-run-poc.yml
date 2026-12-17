@@ -13,6 +13,7 @@ on:
           - test-upload
           - mail-diagnostics
           - mail-transport-mock
+          - combined-e2e-mock
         default: dry-run
       ocp_version:
         description: "OCP version (e.g. 4.21) - used for dry-run and mail-transport-mock modes"
@@ -441,16 +442,197 @@ jobs:
             fi
           done
 
+  combined-e2e-mock:
+    # Credentialed (real synthetic Memsource upload against the test template only) -
+    # same restricted category as api-connectivity/test-upload: environment +
+    # repo/branch guard, and part of credentialed-mode-guard below. The email half uses
+    # the mock sendmail transport exclusively - no real email is ever sent.
+    if: >-
+      inputs.mode == 'combined-e2e-mock' &&
+      github.repository == 'vahiree/monitoring-plugin' &&
+      github.ref == 'refs/heads/gh-actions-localization-poc'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    environment: memsource-poc
+    concurrency:
+      group: localization-combined-e2e-mock-poc
+      cancel-in-progress: false
+    env:
+      MOCK_TEST_EMAIL: mock-test@example.invalid
+    steps:
+      - name: Record validation scope
+        run: |
+          echo "## Scope" >> "$GITHUB_STEP_SUMMARY"
+          echo "This job creates one real Memsource project (test template only) with a synthetic 5-language upload, then validates that its real project URL reaches a test email through a mock sendmail transport that makes no network connections. Real email delivery remains unverified by this job." >> "$GITHUB_STEP_SUMMARY"
+
+      # The runner context (and so $RUNNER_TEMP via ${{ runner.temp }}) is not available
+      # in job-level env: - resolve these paths here instead and export via $GITHUB_ENV.
+      - name: Resolve temporary file paths
+        run: |
+          {
+            echo "MOCK_BIN_DIR=$RUNNER_TEMP/mock-bin"
+            echo "COMBINED_ARGS_FILE=$RUNNER_TEMP/combined-args.txt"
+            echo "COMBINED_STDIN_FILE=$RUNNER_TEMP/combined-stdin.txt"
+            echo "COMBINED_COUNT_FILE=$RUNNER_TEMP/combined-count.txt"
+            echo "COMBINED_RESULT_FILE=$RUNNER_TEMP/combined-result.json"
+          } >> "$GITHUB_ENV"
+
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: ".nvmrc"
+
+      - name: Verify required runner dependencies
+        run: |
+          for tool in node npm git jq make; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              echo "Error: required tool '$tool' is not available on this runner." >&2
+              exit 1
+            fi
+          done
+
+      - name: Install frontend dependencies
+        run: make install-frontend-ci
+
+      - name: Install mock sendmail
+        run: |
+          mkdir -p "$MOCK_BIN_DIR"
+          cat > "$MOCK_BIN_DIR/sendmail" <<'SCRIPT'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          printf '%s\n' "$@" >> "$MOCK_SENDMAIL_ARGS_FILE"
+          cat >> "$MOCK_SENDMAIL_STDIN_FILE"
+          echo "call" >> "$MOCK_SENDMAIL_COUNT_FILE"
+          exit "${MOCK_SENDMAIL_EXIT_CODE:-0}"
+          SCRIPT
+          chmod +x "$MOCK_BIN_DIR/sendmail"
+          echo "$MOCK_BIN_DIR" >> "$GITHUB_PATH"
+
+      - name: Run combined synthetic upload + mock email (test template, mock transport only)
+        env:
+          MEMSOURCE_USERNAME: ${{ secrets.MEMSOURCE_USERNAME }}
+          MEMSOURCE_PASSWORD: ${{ secrets.MEMSOURCE_PASSWORD }}
+          MOCK_SENDMAIL_PATH: ${{ env.MOCK_BIN_DIR }}/sendmail
+          MOCK_SENDMAIL_ARGS_FILE: ${{ env.COMBINED_ARGS_FILE }}
+          MOCK_SENDMAIL_STDIN_FILE: ${{ env.COMBINED_STDIN_FILE }}
+          MOCK_SENDMAIL_COUNT_FILE: ${{ env.COMBINED_COUNT_FILE }}
+          MOCK_SENDMAIL_EXIT_CODE: "0"
+        run: |
+          RESOLVED="$(command -v sendmail || true)"
+          if [[ "$RESOLVED" != "$MOCK_BIN_DIR/sendmail" ]]; then
+            echo "Error: sendmail resolved to '$RESOLVED', expected the mock at '$MOCK_BIN_DIR/sendmail'." >&2
+            exit 1
+          fi
+          : > "$MOCK_SENDMAIL_ARGS_FILE"
+          : > "$MOCK_SENDMAIL_STDIN_FILE"
+          : > "$MOCK_SENDMAIL_COUNT_FILE"
+          node .github/scripts/run-combined-e2e.js
+
+      - name: Verify combined upload + mock email submission
+        working-directory: web
+        run: |
+          if [[ ! -s "$COMBINED_RESULT_FILE" ]]; then
+            echo "Error: expected result marker file not found or empty." >&2
+            exit 1
+          fi
+          PROJECT_URL="$(jq -r '.url' "$COMBINED_RESULT_FILE")"
+          if [[ -z "$PROJECT_URL" || "$PROJECT_URL" == "null" ]]; then
+            echo "Error: result marker did not contain a project url." >&2
+            exit 1
+          fi
+
+          CALL_COUNT="$(wc -l < "$COMBINED_COUNT_FILE" | tr -d '[:space:]')"
+          if [[ "$CALL_COUNT" != "1" ]]; then
+            echo "Error: expected exactly 1 sendmail invocation, got $CALL_COUNT." >&2
+            exit 1
+          fi
+
+          mapfile -t ARGS < "$COMBINED_ARGS_FILE"
+          if [[ "${#ARGS[@]}" -ne 3 || "${ARGS[0]}" != "-f" || "${ARGS[1]}" != "$MOCK_TEST_EMAIL" || "${ARGS[2]}" != "$MOCK_TEST_EMAIL" ]]; then
+            echo "Error: unexpected sendmail arguments: '${ARGS[*]-}' (expected '-f $MOCK_TEST_EMAIL $MOCK_TEST_EMAIL')." >&2
+            exit 1
+          fi
+
+          HEADER="$(sed '/^$/q' "$COMBINED_STDIN_FILE")"
+          FROM_COUNT="$(grep -c '^From:' <<<"$HEADER")"
+          TO_COUNT="$(grep -c '^To:' <<<"$HEADER")"
+          SUBJECT_COUNT="$(grep -c '^Subject:' <<<"$HEADER")"
+          if [[ "$FROM_COUNT" != "1" || "$TO_COUNT" != "1" || "$SUBJECT_COUNT" != "1" ]]; then
+            echo "Error: expected exactly one From, To and Subject header (got From=$FROM_COUNT To=$TO_COUNT Subject=$SUBJECT_COUNT)." >&2
+            exit 1
+          fi
+
+          FROM_LINE="$(grep '^From:' <<<"$HEADER")"
+          TO_LINE="$(grep '^To:' <<<"$HEADER")"
+          SUBJECT_LINE="$(grep '^Subject:' <<<"$HEADER")"
+
+          if [[ "$FROM_LINE" != "From: $MOCK_TEST_EMAIL" || "$TO_LINE" != "To: $MOCK_TEST_EMAIL" ]]; then
+            echo "Error: unexpected From/To header: '$FROM_LINE' / '$TO_LINE'." >&2
+            exit 1
+          fi
+
+          EXPECTED_SUBJECT="Subject: [TEST - CI COMBINED E2E] Synthetic test-upload validation (not a --live run)"
+          if [[ "$SUBJECT_LINE" != "$EXPECTED_SUBJECT" ]]; then
+            echo "Error: unexpected Subject header: '$SUBJECT_LINE' (expected '$EXPECTED_SUBJECT')." >&2
+            exit 1
+          fi
+
+          if grep -qiE '^(cc|bcc):' <<<"$HEADER"; then
+            echo "Error: unexpected Cc/Bcc header found." >&2
+            exit 1
+          fi
+
+          if ! grep -qF "$PROJECT_URL" "$COMBINED_STDIN_FILE"; then
+            echo "Error: the real project url was not found in the captured email body." >&2
+            exit 1
+          fi
+
+          source ./i18n-scripts/languages.sh
+          LANG_LINE="$(grep '^Languages uploaded:' "$COMBINED_STDIN_FILE")"
+          EXPECTED_LANGS_SORTED="$(printf '%s\n' "${LANGUAGES[@]}" | sort)"
+          ACTUAL_LANGS_SORTED="$(tr ' ' '\n' <<<"${LANG_LINE#Languages uploaded: }" | sort)"
+          if [[ "$ACTUAL_LANGS_SORTED" != "$EXPECTED_LANGS_SORTED" ]]; then
+            echo "Error: language tokens do not exactly match." >&2
+            echo "Expected: $(tr '\n' ' ' <<<"$EXPECTED_LANGS_SORTED")" >&2
+            echo "Got: $(tr '\n' ' ' <<<"$ACTUAL_LANGS_SORTED")" >&2
+            exit 1
+          fi
+
+          {
+            echo "## Combined synthetic upload + mock email validation"
+            echo "- Real synthetic Memsource project created and fully uploaded (test template only): OK"
+            echo "- Exactly 1 mock sendmail invocation with exactly 3 expected arguments: OK"
+            echo "- Exactly one From/To/Subject header, exact expected values, no Cc/Bcc: OK"
+            echo "- Real project URL and exactly the 5 expected languages present in the email body: OK"
+            echo ""
+            echo "Real email delivery remains unverified by this job; no network call was made for the email itself."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Clean up temporary mock files
+        if: always()
+        run: |
+          # Guard against unset paths in case the path-resolution step itself failed.
+          for f in "$MOCK_BIN_DIR" "$COMBINED_ARGS_FILE" "$COMBINED_STDIN_FILE" "$COMBINED_COUNT_FILE" "$COMBINED_RESULT_FILE"; do
+            if [[ -n "$f" ]]; then
+              rm -rf "$f"
+            fi
+          done
+
   credentialed-mode-guard:
     # Fails explicitly instead of leaving the run as a silent all-skipped success when a
     # credential-bearing mode is requested from outside the authorized repo/branch.
     if: >-
-      (inputs.mode == 'api-connectivity' || inputs.mode == 'test-upload') &&
+      (inputs.mode == 'api-connectivity' || inputs.mode == 'test-upload' || inputs.mode == 'combined-e2e-mock') &&
       !(github.repository == 'vahiree/monitoring-plugin' && github.ref == 'refs/heads/gh-actions-localization-poc')
     runs-on: ubuntu-latest
     timeout-minutes: 1
     steps:
       - name: Reject unauthorized credentialed-mode run
         run: |
-          echo "Error: api-connectivity and test-upload modes are restricted to vahiree/monitoring-plugin on gh-actions-localization-poc." >&2
+          echo "Error: api-connectivity, test-upload and combined-e2e-mock modes are restricted to vahiree/monitoring-plugin on gh-actions-localization-poc." >&2
           exit 1
