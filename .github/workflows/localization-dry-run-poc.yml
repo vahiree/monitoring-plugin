@@ -12,14 +12,15 @@ on:
           - api-connectivity
           - test-upload
           - mail-diagnostics
+          - mail-transport-mock
         default: dry-run
       ocp_version:
-        description: "OCP version (e.g. 4.21) - only used for dry-run mode"
+        description: "OCP version (e.g. 4.21) - used for dry-run and mail-transport-mock modes"
         required: true
         type: string
         default: "4.21"
       sprint:
-        description: "Sprint number (e.g. 258) - only used for dry-run mode"
+        description: "Sprint number (e.g. 258) - used for dry-run and mail-transport-mock modes"
         required: true
         type: string
         default: "258"
@@ -222,6 +223,204 @@ jobs:
               echo "TCP connection to \`$MX_HOST:25\` failed immediately (exit code $RESULT, e.g. connection refused or network unreachable). This does not by itself confirm port 25 is blocked at the network/policy level." >> "$GITHUB_STEP_SUMMARY"
             fi
           fi
+
+  mail-transport-mock:
+    # No credentials, no mutations - same category as mail-diagnostics (no
+    # environment, not part of credentialed-mode-guard below). Checkout and
+    # dependency installation still reach the network; only the mock sendmail
+    # transport itself makes no network connections.
+    if: inputs.mode == 'mail-transport-mock'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      OCP_VERSION: ${{ inputs.ocp_version }}
+      SPRINT: ${{ inputs.sprint }}
+      MOCK_TEST_EMAIL: mock-test@example.invalid
+      MOCK_BIN_DIR: ${{ runner.temp }}/mock-bin
+      SUCCESS_ARGS_FILE: ${{ runner.temp }}/mock-success-args.txt
+      SUCCESS_STDIN_FILE: ${{ runner.temp }}/mock-success-stdin.txt
+      SUCCESS_COUNT_FILE: ${{ runner.temp }}/mock-success-count.txt
+      FAILURE_ARGS_FILE: ${{ runner.temp }}/mock-failure-args.txt
+      FAILURE_STDIN_FILE: ${{ runner.temp }}/mock-failure-stdin.txt
+      FAILURE_COUNT_FILE: ${{ runner.temp }}/mock-failure-count.txt
+      FAILURE_OUTPUT_FILE: ${{ runner.temp }}/mock-failure-script-output.txt
+    steps:
+      - name: Record validation scope
+        run: |
+          echo "## Scope" >> "$GITHUB_STEP_SUMMARY"
+          echo "This job validates only the local sendmail-invocation mechanics of localization.sh --test-email, using a mock executable that makes no network connections. Real email delivery remains unverified by this job." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: ".nvmrc"
+
+      - name: Verify required runner dependencies
+        run: |
+          for tool in node npm git jq make; do
+            if ! command -v "$tool" >/dev/null 2>&1; then
+              echo "Error: required tool '$tool' is not available on this runner." >&2
+              exit 1
+            fi
+          done
+
+      - name: Install frontend dependencies
+        run: make install-frontend-ci
+
+      - name: Install mock sendmail
+        run: |
+          mkdir -p "$MOCK_BIN_DIR"
+          cat > "$MOCK_BIN_DIR/sendmail" <<'SCRIPT'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          printf '%s\n' "$@" >> "$MOCK_SENDMAIL_ARGS_FILE"
+          cat >> "$MOCK_SENDMAIL_STDIN_FILE"
+          echo "call" >> "$MOCK_SENDMAIL_COUNT_FILE"
+          exit "${MOCK_SENDMAIL_EXIT_CODE:-0}"
+          SCRIPT
+          chmod +x "$MOCK_BIN_DIR/sendmail"
+          echo "$MOCK_BIN_DIR" >> "$GITHUB_PATH"
+
+      - name: Run localization.sh --test-email against the mock (successful submission)
+        working-directory: web
+        env:
+          MOCK_SENDMAIL_ARGS_FILE: ${{ env.SUCCESS_ARGS_FILE }}
+          MOCK_SENDMAIL_STDIN_FILE: ${{ env.SUCCESS_STDIN_FILE }}
+          MOCK_SENDMAIL_COUNT_FILE: ${{ env.SUCCESS_COUNT_FILE }}
+          MOCK_SENDMAIL_EXIT_CODE: "0"
+        run: |
+          RESOLVED="$(command -v sendmail || true)"
+          if [[ "$RESOLVED" != "$MOCK_BIN_DIR/sendmail" ]]; then
+            echo "Error: sendmail resolved to '$RESOLVED', expected the mock at '$MOCK_BIN_DIR/sendmail'." >&2
+            exit 1
+          fi
+          : > "$MOCK_SENDMAIL_ARGS_FILE"
+          : > "$MOCK_SENDMAIL_STDIN_FILE"
+          : > "$MOCK_SENDMAIL_COUNT_FILE"
+          ./i18n-scripts/localization.sh -v "$OCP_VERSION" -s "$SPRINT" --test-email "$MOCK_TEST_EMAIL"
+
+      - name: Verify successful mock submission
+        run: |
+          CALL_COUNT="$(wc -l < "$SUCCESS_COUNT_FILE" | tr -d '[:space:]')"
+          if [[ "$CALL_COUNT" != "1" ]]; then
+            echo "Error: expected exactly 1 sendmail invocation, got $CALL_COUNT." >&2
+            exit 1
+          fi
+
+          mapfile -t ARGS < "$SUCCESS_ARGS_FILE"
+          if [[ "${#ARGS[@]}" -ne 3 ]]; then
+            echo "Error: expected exactly 3 sendmail arguments, got ${#ARGS[@]}: ${ARGS[*]-}" >&2
+            exit 1
+          fi
+          if [[ "${ARGS[0]}" != "-f" || "${ARGS[1]}" != "$MOCK_TEST_EMAIL" || "${ARGS[2]}" != "$MOCK_TEST_EMAIL" ]]; then
+            echo "Error: unexpected sendmail arguments: '${ARGS[*]}' (expected '-f $MOCK_TEST_EMAIL $MOCK_TEST_EMAIL')." >&2
+            exit 1
+          fi
+
+          BRANCH="$(git branch --show-current)"
+          HEADER="$(sed '/^$/q' "$SUCCESS_STDIN_FILE")"
+
+          FROM_COUNT="$(grep -c '^From:' <<<"$HEADER")"
+          TO_COUNT="$(grep -c '^To:' <<<"$HEADER")"
+          SUBJECT_COUNT="$(grep -c '^Subject:' <<<"$HEADER")"
+          if [[ "$FROM_COUNT" != "1" || "$TO_COUNT" != "1" || "$SUBJECT_COUNT" != "1" ]]; then
+            echo "Error: expected exactly one From, To and Subject header (got From=$FROM_COUNT To=$TO_COUNT Subject=$SUBJECT_COUNT)." >&2
+            exit 1
+          fi
+
+          FROM_LINE="$(grep '^From:' <<<"$HEADER")"
+          TO_LINE="$(grep '^To:' <<<"$HEADER")"
+          SUBJECT_LINE="$(grep '^Subject:' <<<"$HEADER")"
+
+          if [[ "$FROM_LINE" != "From: $MOCK_TEST_EMAIL" ]]; then
+            echo "Error: unexpected From header: '$FROM_LINE'." >&2
+            exit 1
+          fi
+          if [[ "$TO_LINE" != "To: $MOCK_TEST_EMAIL" ]]; then
+            echo "Error: unexpected or additional recipient in To header: '$TO_LINE'." >&2
+            exit 1
+          fi
+
+          EXPECTED_SUBJECT="Subject: [TEST - DRY RUN] Translation request: [OCP $OCP_VERSION] UI Localization monitoring-plugin - Sprint $SPRINT/Branch $BRANCH"
+          if [[ "$SUBJECT_LINE" != "$EXPECTED_SUBJECT" ]]; then
+            echo "Error: unexpected Subject header: '$SUBJECT_LINE' (expected '$EXPECTED_SUBJECT')." >&2
+            exit 1
+          fi
+
+          if grep -qiE '^(cc|bcc):' <<<"$HEADER"; then
+            echo "Error: unexpected Cc/Bcc header found - --test-email must never include one." >&2
+            exit 1
+          fi
+
+          if ! grep -qF "Please translate the attached project for OCP $OCP_VERSION, sprint $SPRINT:" "$SUCCESS_STDIN_FILE"; then
+            echo "Error: expected body text not found." >&2
+            exit 1
+          fi
+          if ! grep -qF "MEMSOURCE_PROJECT_LINK_PLACEHOLDER" "$SUCCESS_STDIN_FILE"; then
+            echo "Error: expected dry-run placeholder text not found in body." >&2
+            exit 1
+          fi
+          if ! grep -qF "Languages requested:" "$SUCCESS_STDIN_FILE"; then
+            echo "Error: expected 'Languages requested:' line not found." >&2
+            exit 1
+          fi
+
+          echo "## Successful mock submission" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Exactly 1 sendmail invocation with exactly 3 expected arguments: OK" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Exactly one From/To/Subject header, exact expected values, no Cc/Bcc: OK" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Expected body content: OK" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Run localization.sh --test-email against the mock (simulated sendmail failure)
+        working-directory: web
+        env:
+          MOCK_SENDMAIL_ARGS_FILE: ${{ env.FAILURE_ARGS_FILE }}
+          MOCK_SENDMAIL_STDIN_FILE: ${{ env.FAILURE_STDIN_FILE }}
+          MOCK_SENDMAIL_COUNT_FILE: ${{ env.FAILURE_COUNT_FILE }}
+          MOCK_SENDMAIL_EXIT_CODE: "1"
+        run: |
+          RESOLVED="$(command -v sendmail || true)"
+          if [[ "$RESOLVED" != "$MOCK_BIN_DIR/sendmail" ]]; then
+            echo "Error: sendmail resolved to '$RESOLVED', expected the mock at '$MOCK_BIN_DIR/sendmail'." >&2
+            exit 1
+          fi
+          : > "$MOCK_SENDMAIL_ARGS_FILE"
+          : > "$MOCK_SENDMAIL_STDIN_FILE"
+          : > "$MOCK_SENDMAIL_COUNT_FILE"
+          if ./i18n-scripts/localization.sh -v "$OCP_VERSION" -s "$SPRINT" --test-email "$MOCK_TEST_EMAIL" > "$FAILURE_OUTPUT_FILE" 2>&1; then
+            echo "Error: expected localization.sh to exit non-zero when sendmail fails, but it succeeded." >&2
+            cat "$FAILURE_OUTPUT_FILE" >&2
+            exit 1
+          fi
+          echo "localization.sh correctly exited non-zero on simulated sendmail failure."
+
+      - name: Verify simulated failure propagation
+        run: |
+          CALL_COUNT="$(wc -l < "$FAILURE_COUNT_FILE" | tr -d '[:space:]')"
+          if [[ "$CALL_COUNT" != "1" ]]; then
+            echo "Error: expected exactly 1 sendmail invocation during the failure scenario, got $CALL_COUNT." >&2
+            exit 1
+          fi
+
+          if ! grep -qF "Error: sendmail failed to submit the test email." "$FAILURE_OUTPUT_FILE"; then
+            echo "Error: expected error message not found in localization.sh output." >&2
+            exit 1
+          fi
+
+          echo "## Simulated sendmail failure" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Exactly 1 sendmail invocation: OK" >> "$GITHUB_STEP_SUMMARY"
+          echo "- localization.sh exited non-zero and reported the expected error: OK" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Clean up temporary mock files
+        if: always()
+        run: |
+          rm -rf "$MOCK_BIN_DIR" \
+                 "$SUCCESS_ARGS_FILE" "$SUCCESS_STDIN_FILE" "$SUCCESS_COUNT_FILE" \
+                 "$FAILURE_ARGS_FILE" "$FAILURE_STDIN_FILE" "$FAILURE_COUNT_FILE" "$FAILURE_OUTPUT_FILE"
 
   credentialed-mode-guard:
     # Fails explicitly instead of leaving the run as a silent all-skipped success when a
