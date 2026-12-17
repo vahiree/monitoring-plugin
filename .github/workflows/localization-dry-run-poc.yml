@@ -3,34 +3,44 @@ name: Localization dry run (PoC)
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        description: "What to run"
+        required: true
+        type: choice
+        options:
+          - dry-run
+          - api-connectivity
+        default: dry-run
       ocp_version:
-        description: "OCP version (e.g. 4.21)"
+        description: "OCP version (e.g. 4.21) - only used for dry-run mode"
         required: true
         type: string
+        default: "4.21"
       sprint:
-        description: "Sprint number (e.g. 258)"
+        description: "Sprint number (e.g. 258) - only used for dry-run mode"
         required: true
         type: string
+        default: "258"
 
 permissions:
   contents: read
 
-concurrency:
-  group: localization-dry-run-poc
-  cancel-in-progress: true
-
 jobs:
   dry-run:
+    if: inputs.mode == 'dry-run'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    concurrency:
+      group: localization-dry-run-poc
+      cancel-in-progress: true
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version-file: ".nvmrc"
 
@@ -52,3 +62,52 @@ jobs:
           OCP_VERSION: ${{ inputs.ocp_version }}
           SPRINT: ${{ inputs.sprint }}
         run: ./i18n-scripts/localization.sh -v "$OCP_VERSION" -s "$SPRINT" -n
+
+  api-connectivity:
+    if: >-
+      inputs.mode == 'api-connectivity' &&
+      github.repository == 'vahiree/monitoring-plugin' &&
+      github.ref == 'refs/heads/gh-actions-localization-poc'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: memsource-poc
+    concurrency:
+      group: localization-api-connectivity-poc
+      cancel-in-progress: true
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: ".nvmrc"
+
+      - name: Verify required runner dependencies
+        run: |
+          if ! command -v node >/dev/null 2>&1; then
+            echo "Error: required tool 'node' is not available on this runner." >&2
+            exit 1
+          fi
+
+      - name: Verify Memsource API connectivity (read-only)
+        env:
+          MEMSOURCE_USERNAME: ${{ secrets.MEMSOURCE_USERNAME }}
+          MEMSOURCE_PASSWORD: ${{ secrets.MEMSOURCE_PASSWORD }}
+        run: node .github/scripts/verify-memsource-connectivity.js
+
+  api-connectivity-guard:
+    # Fails explicitly instead of leaving the run as a silent all-skipped success
+    # when api-connectivity is requested from outside the authorized repo/branch.
+    if: >-
+      inputs.mode == 'api-connectivity' &&
+      !(github.repository == 'vahiree/monitoring-plugin' && github.ref == 'refs/heads/gh-actions-localization-poc')
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Reject unauthorized api-connectivity run
+        run: |
+          echo "Error: api-connectivity mode is restricted to vahiree/monitoring-plugin on gh-actions-localization-poc." >&2
+          exit 1
